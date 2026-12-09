@@ -1,0 +1,136 @@
+name: Trivy & Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trivy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate repository files and wrapper code
+        run: |
+          set -euo pipefail
+          python3 - << 'EOF'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          import yaml
+
+          for path in [
+              *pathlib.Path(".github").rglob("*.yml"),
+              *pathlib.Path(".github").rglob("*.yaml"),
+              pathlib.Path("max-deps.yaml"),
+              pathlib.Path("ru.max.Unofficial.bundle.yaml"),
+          ]:
+              if path.exists():
+                  yaml.safe_load(path.read_text(encoding="utf-8"))
+                  print(f"YAML OK: {path}")
+
+          ET.parse("ru.max.Unofficial.metainfo.xml")
+          print("XML OK: ru.max.Unofficial.metainfo.xml")
+          EOF
+
+          python3 -m py_compile pages-index.py scripts/bump-libs.py
+          sh -n run_max.sh
+          test -s assets/logo.webp
+          gcc -shared -fPIC -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/libnetlink-stub.so" netlink_stub.c -ldl
+          rm -f "$RUNNER_TEMP/libnetlink-stub.so"
+
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run full Trivy report (all severities)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          format: json
+          output: trivy-full.json
+          exit-code: "0"
+
+      - name: Summarize all Trivy findings
+        run: |
+          python3 - << 'EOF'
+          import collections
+          import json
+          import os
+
+          data = json.load(open("trivy-full.json", encoding="utf-8"))
+          counts = collections.Counter()
+          details = []
+          for res in data.get("Results", []):
+              target = res.get("Target", "")
+              for vuln in res.get("Vulnerabilities") or []:
+                  sev = vuln.get("Severity", "UNKNOWN")
+                  counts[sev] += 1
+                  details.append((sev, vuln.get("VulnerabilityID", ""), vuln.get("PkgName", ""), target, vuln.get("InstalledVersion", ""), vuln.get("FixedVersion", "unfixed")))
+              for misc in res.get("Misconfigurations") or []:
+                  if misc.get("Status") == "FAIL":
+                      sev = misc.get("Severity", "UNKNOWN")
+                      counts[sev] += 1
+                      details.append((sev, misc.get("ID", ""), "misconfig", target, "", misc.get("Title", "")))
+              for sec in res.get("Secrets") or []:
+                  sev = sec.get("Severity", "CRITICAL")
+                  counts[sev] += 1
+                  details.append((sev, sec.get("RuleID", ""), "secret", target, "", sec.get("Title", "")))
+
+          lines = [f"### Trivy Scan Summary (`{os.environ['GITHUB_SHA'][:12]}`)", ""]
+          if not details:
+              lines.append("No vulnerabilities, misconfigurations, or secrets found.")
+          else:
+              lines.append("Severity counts: " + ", ".join(f"**{k}**: {v}" for k, v in sorted(counts.items())))
+              lines.append("")
+              lines.append("| Severity | ID | Package / Kind | Target | Installed | Fixed / Title |")
+              lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+              for row in details:
+                  lines.append("| " + " | ".join(str(x).replace("|", "\\|") for x in row) + " |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write("\n".join(lines) + "\n")
+          EOF
+
+      - name: Blocking Trivy gate (without ignorefile)
+        if: hashFiles('.trivyignore.yaml') == ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: true
+
+      - name: Blocking Trivy gate (with .trivyignore.yaml)
+        if: hashFiles('.trivyignore.yaml') != ''
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          trivyignores: .trivyignore.yaml
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: true

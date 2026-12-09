@@ -8,43 +8,149 @@ on:
   schedule:
     - cron: '0 15 * * *'
 
-permissions:
-  contents: write
-  pages: write
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: build-and-publish
+  cancel-in-progress: false
 
 jobs:
-  build:
-    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip build]')
+  changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.filter.outputs.should_build }}
+    steps:
+      - name: Determine whether wrapper or schedule requires a build
+        id: filter
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$EVENT_NAME" = "schedule" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if printf '%s' "$COMMIT_MSG" | grep -qF '[skip build]'; then
+            echo "Commit requests [skip build]; skipping build"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED=$(gh api "repos/${{ github.repository }}/compare/${BEFORE_SHA}...${HEAD_SHA}" --jq '.files[].filename')
+          if [ -z "$CHANGED" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SHOULD_BUILD=false
+          while IFS= read -r path; do
+            [ -z "$path" ] && continue
+            case "$path" in
+              .github/*|README.md|docs/*|chit/*|assets/*|.trivyignore.yaml|max-deps.yaml)
+                ;;
+              *)
+                echo "Program wrapper file changed: $path"
+                SHOULD_BUILD=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       signed: ${{ steps.sign.outputs.signed }}
       version: ${{ steps.fetch_version.outputs.version }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder curl cpio rpm2cpio aria2 gnupg
+          sudo apt-get install -y flatpak flatpak-builder ostree curl cpio rpm2cpio aria2 gnupg python3
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
 
       - name: Fetch latest MAX version
         id: fetch_version
         run: |
-          set -euo pipefail
-          curl -fsSL "https://download.max.ru/linux/rpm/el/9/x86_64/repodata/repomd.xml" -o repomd.xml
-          PRIMARY_PATH=$(grep -oP 'href="\Krepodata/[^"]+-primary\.xml\.gz' repomd.xml | head -n 1)
-          curl -fsSL "https://download.max.ru/linux/rpm/el/9/x86_64/$PRIMARY_PATH" -o primary.xml.gz
-          gzip -df primary.xml.gz
-          RPM_FILE=$(grep -o 'MAX-[0-9.]*\.rpm' primary.xml | sort -V | tail -n 1)
-          VERSION=$(echo "$RPM_FILE" | sed -E 's/^MAX-([0-9.]+)\.rpm$/\1/')
-          echo "rpm_file=$RPM_FILE" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Found MAX version: $VERSION ($RPM_FILE)"
+          python3 - << 'EOF'
+          import gzip
+          import os
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          BASE = "https://download.max.ru/linux/rpm/el/9/x86_64/"
+
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "max-flatpak-builder/1.0"})
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  return resp.read()
+
+          repomd = ET.fromstring(fetch(BASE + "repodata/repomd.xml"))
+          ns_repo = {"r": "http://linux.duke.edu/metadata/repo"}
+          primary_href = None
+          for data in repomd.findall("r:data", ns_repo):
+              if data.attrib.get("type") == "primary":
+                  loc = data.find("r:location", ns_repo)
+                  if loc is not None:
+                      primary_href = loc.attrib.get("href")
+                      break
+          if not primary_href:
+              raise RuntimeError("Could not locate primary metadata in repomd.xml")
+
+          primary_xml = gzip.decompress(fetch(BASE + primary_href))
+          root = ET.fromstring(primary_xml)
+          ns_common = {"c": "http://linux.duke.edu/metadata/common"}
+
+          candidates = []
+          for pkg in root.findall("c:package", ns_common):
+              name = pkg.findtext("c:name", default="", namespaces=ns_common)
+              arch = pkg.findtext("c:arch", default="", namespaces=ns_common)
+              if name != "MAX" or arch != "x86_64":
+                  continue
+              ver_el = pkg.find("c:version", ns_common)
+              loc_el = pkg.find("c:location", ns_common)
+              if ver_el is None or loc_el is None:
+                  continue
+              ver = ver_el.attrib.get("ver", "")
+              href = loc_el.attrib.get("href", "")
+              if not ver or not href:
+                  continue
+              key = tuple(int(part) if part.isdigit() else 0 for part in ver.split("."))
+              candidates.append((key, ver, href))
+
+          if not candidates:
+              raise RuntimeError("No MAX x86_64 package found in primary.xml")
+
+          candidates.sort(key=lambda item: item[0])
+          _, version, rpm_href = candidates[-1]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"rpm_href={rpm_href}\n")
+              out.write(f"version={version}\n")
+          print(f"Found MAX version: {version} ({rpm_href})")
+          EOF
 
       - name: Check if version already released
         id: check_release
@@ -68,13 +174,13 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          RPM_FILE="${{ steps.fetch_version.outputs.rpm_file }}"
+          RPM_HREF="${{ steps.fetch_version.outputs.rpm_href }}"
           aria2c -x 16 -s 16 -k 1M --connect-timeout=15 --timeout=60 \
-            "https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_FILE" -o max.rpm
+            "https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_HREF" -o max.rpm
           test -s max.rpm
           echo "sha256=$(sha256sum max.rpm | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "size=$(stat -c%s max.rpm)" >> "$GITHUB_OUTPUT"
-          echo "url=https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_FILE" >> "$GITHUB_OUTPUT"
+          echo "url=https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_HREF" >> "$GITHUB_OUTPUT"
 
       - name: Unpack RPM into the bundle tree
         if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
@@ -86,7 +192,6 @@ jobs:
           test -x payload/usr/share/max/bin/max
           mkdir -p stage
           mv payload/usr/share/max stage/max
-          ln -sfn ../bin/max-service/lib64/libpulsecommon-14.0.so stage/max/lib64/libpulsecommon-14.0.so
 
           ICON=$(find payload/usr/share/icons -type f -name '*.png' -printf '%s %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)
           if [ -z "$ICON" ]; then
@@ -99,17 +204,8 @@ jobs:
           sed -i "s|VERSION_PLACEHOLDER|$VERSION|g" ru.max.Unofficial.metainfo.xml
           sed -i "s|DATE_PLACEHOLDER|$(date +%Y-%m-%d)|g" ru.max.Unofficial.metainfo.xml
 
-      - name: Build full Flatpak bundle
-        if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
-        run: |
-          set -euo pipefail
-          flatpak-builder --user --force-clean --repo=bundle_repo build_dir ru.max.Unofficial.bundle.yaml
-          flatpak build-bundle bundle_repo MAX.flatpak ru.max.Unofficial \
-            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
-          test -s MAX.flatpak
-
-      - name: Sign the update repository
-        id: sign
+      - name: Import signing key
+        id: gpg
         if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
         env:
           FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
@@ -125,8 +221,67 @@ jobs:
           printf '%s\n' "$FLATPAK_GPG_KEY" | gpg --batch --homedir "$GNUPGHOME" --import
           KEYID=$(gpg --batch --homedir "$GNUPGHOME" --list-secret-keys --with-colons | awk -F: '$1=="sec"{print $5; exit}')
           test -n "$KEYID"
+          echo "keyid=$KEYID" >> "$GITHUB_OUTPUT"
+
+      - name: Preserve prior OSTree repository history
+        if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          GNUPGHOME="$RUNNER_TEMP/gnupg"
+          KEYID="${{ steps.gpg.outputs.keyid }}"
+          rm -rf bundle_repo
+          ostree --repo=bundle_repo init --mode=archive-z2
+          if curl -fsIL "https://yrmuq.github.io/max-flatpak/summary" >/dev/null 2>&1; then
+            gpg --batch --homedir "$GNUPGHOME" --export "$KEYID" > "$RUNNER_TEMP/repo.gpg"
+            ostree --repo=bundle_repo remote add --gpg-import="$RUNNER_TEMP/repo.gpg" pages "https://yrmuq.github.io/max-flatpak/"
+            ostree --repo=bundle_repo pull --depth=5 pages app/ru.max.Unofficial/x86_64/master || true
+            ostree --repo=bundle_repo remote delete pages || true
+          fi
+
+      - name: Build full Flatpak bundle
+        if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          GNUPGHOME="$RUNNER_TEMP/gnupg"
+          KEYID="${{ steps.gpg.outputs.keyid }}"
+          flatpak-builder --user --force-clean --repo=bundle_repo \
+            --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID" \
+            build_dir ru.max.Unofficial.bundle.yaml
+          flatpak build-bundle bundle_repo MAX.flatpak ru.max.Unofficial \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          test -s MAX.flatpak
+
+      - name: Sign and verify the update repository
+        id: sign
+        if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
+        run: |
+          set -euo pipefail
+          GNUPGHOME="$RUNNER_TEMP/gnupg"
+          KEYID="${{ steps.gpg.outputs.keyid }}"
+
           flatpak build-sign --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID" bundle_repo ru.max.Unofficial master
-          flatpak build-update-repo --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID" bundle_repo
+          flatpak build-update-repo --generate-static-deltas --prune --prune-depth=5 \
+            --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID" bundle_repo
+
+          RESIGNED=false
+          for ref in $(ostree --repo=bundle_repo refs); do
+            if ! ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref" >/dev/null 2>&1; then
+              echo "Signing OSTree ref: $ref"
+              ostree --repo=bundle_repo gpg-sign --gpg-homedir="$GNUPGHOME" "$ref" "$KEYID"
+              RESIGNED=true
+            fi
+          done
+
+          if [ "$RESIGNED" = true ]; then
+            flatpak build-update-repo --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID" bundle_repo
+          fi
+
+          for ref in $(ostree --repo=bundle_repo refs); do
+            rev=$(ostree --repo=bundle_repo rev-parse "$ref")
+            test -s "bundle_repo/objects/${rev:0:2}/${rev:2}.commitmeta"
+            ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref" | grep -q "Good signature"
+          done
+
           rm -rf public_repo
           mkdir public_repo
           cp -aL bundle_repo/. public_repo/
@@ -156,14 +311,14 @@ jobs:
 
       - name: Upload update repository
         if: steps.sign.outputs.signed == 'true'
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: public_repo
           include-hidden-files: true
 
       - name: Upload flatpak bundle artifact
         if: steps.sign.outputs.signed == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flatpak-bundle
           path: MAX.flatpak
@@ -171,7 +326,7 @@ jobs:
 
       - name: Upload flatpakref artifact
         if: steps.sign.outputs.signed == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flatpakref
           path: ru.max.Unofficial.flatpakref
@@ -181,26 +336,30 @@ jobs:
     needs: build
     if: needs.build.outputs.signed == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Download flatpak bundle
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: flatpak-bundle
 
       - name: Download flatpakref
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: flatpakref
 
       - name: Deploy update repository
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ needs.build.outputs.version }}
           name: MAX v${{ needs.build.outputs.version }}

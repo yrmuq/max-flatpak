@@ -7,12 +7,14 @@ import urllib.request
 from pathlib import Path
 
 YAML = Path("max-deps.yaml")
+HEADERS = {"User-Agent": "max-flatpak-updater/1.0"}
 text = YAML.read_text()
 
 
 def fetch(url):
-    with urllib.request.urlopen(url, timeout=60) as response:
-        return response.read()
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=60) as response:
+        return response.read(), response.headers
 
 
 def gitlab_project(url):
@@ -21,9 +23,20 @@ def gitlab_project(url):
 
 
 def latest_tag(url, prefix):
-    tags = json.loads(fetch(
-        f"https://gitlab.freedesktop.org/api/v4/projects/{gitlab_project(url)}/repository/tags?per_page=100"
-    ))
+    project = gitlab_project(url)
+    tags = []
+    page = "1"
+    for _ in range(10):
+        body, headers = fetch(
+            f"https://gitlab.freedesktop.org/api/v4/projects/{project}/repository/tags"
+            f"?order_by=updated&sort=desc&per_page=100&page={page}"
+        )
+        tags.extend(json.loads(body))
+        next_page = headers.get("X-Next-Page", "").strip()
+        if not next_page:
+            break
+        page = next_page
+
     best = None
     best_key = None
     for tag in tags:
@@ -58,7 +71,8 @@ current = re.search(
 )
 if current:
     series, version = current.group(2), current.group(3)
-    page = fetch(f"https://kerberos.org/dist/krb5/{series}/").decode("utf-8", "replace")
+    page_bytes, _ = fetch(f"https://kerberos.org/dist/krb5/{series}/")
+    page = page_bytes.decode("utf-8", "replace")
     versions = sorted(
         {found for found in re.findall(rf"krb5-({re.escape(series)}\.\d+)\.tar\.gz", page)},
         key=lambda value: tuple(int(part) for part in value.split(".")),
@@ -67,7 +81,8 @@ if current:
     if versions and versions[-1] != version:
         new_version = versions[-1]
         new_url = f"https://kerberos.org/dist/krb5/{series}/krb5-{new_version}.tar.gz"
-        digest = hashlib.sha256(fetch(new_url)).hexdigest()
+        tarball, _ = fetch(new_url)
+        digest = hashlib.sha256(tarball).hexdigest()
         text = text.replace(current.group(1), new_url, 1).replace(current.group(4), digest, 1)
         changed = True
         print(f"krb5 {version} -> {new_version}")

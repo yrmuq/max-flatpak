@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/logo.webp" alt="MAX Flatpak logo" width="128">
   <h1>MAX Flatpak (неофициальная сборка)</h1>
 
   [![Build Status](https://github.com/yrmuq/max-flatpak/actions/workflows/build.yml/badge.svg)](https://github.com/yrmuq/max-flatpak/actions/workflows/build.yml)
@@ -17,6 +18,10 @@
 
 Неофициальная самодостаточная сборка мессенджера `MAX` в формате `Flatpak` на базе среды выполнения `org.freedesktop.Platform`, обеспечивающая изолированный запуск в песочнице без модификации хост-системы.
 
+<p align="center">
+  <img src="assets/screenshot.webp" alt="screenshot" width="59%">
+</p>
+
 ---
 
 ## Особенности
@@ -24,7 +29,7 @@
 * **Строгая изоляция файловой системы:** Прямой доступ ко всей домашней директории заблокирован; передача файлов осуществляется исключительно через системный диалог (`XDG Desktop Portal`).
 * **Графический стек и мультимедиа:** Отрисовка окна выполняется через `X11` (или `XWayland` в сессиях `Wayland`, так как в официальном `rpm`-пакете отсутствует нативный плагин `Wayland`). Аудио- и видеозвонки работают через `PipeWire`, с поддержкой системных уведомлений и иконки в трее.
 * **Автоматизированные обновления (`CI/CD`):** `GitHub Actions` ежедневно в `15:00 UTC` проверяет наличие нового `rpm`-пакета, автоматически собирает `MAX.flatpak`, подписывает репозиторий обновлений и публикует актуальный `ru.max.Unofficial.flatpakref` в разделе релизов.
-* **Внутренняя структура:** Приложение размещается в `/app/opt/max` и запускается через исполняемый файл `/app/opt/max/bin/max` с идентификатором `ru.max.Unofficial`.
+* **Внутренняя структура:** Приложение размещается в `/app/opt/max` и запускается через обёртку `/app/bin/run_max.sh` поверх `/app/opt/max/bin/max` с идентификатором `ru.max.Unofficial`.
 
 ---
 
@@ -35,14 +40,17 @@
 | Формат | `x86_64` | `arm64` |
 | :--- | :---: | :---: |
 | `Flatpak` | ✅ | ❌ |
-| `AppImage` | ❌ | ❌ |
+
+| Формат | Нативный Wayland | XWayland | Нативный X11 |
+| :--- | :---: | :---: | :---: |
+| `Flatpak` | ❌ | ✅ | Не проверено |
 
 ### Установка с автообновлением (`.flatpakref`)
 
 Скачайте файл `ru.max.Unofficial.flatpakref` со страницы [релизов](https://github.com/yrmuq/max-flatpak/releases/latest) и выполните установку:
 
 ```bash
-flatpak remote-delete --user max-repo || true
+flatpak remote-delete --user max-unofficial || true
 flatpak uninstall --user ru.max.Unofficial || true
 flatpak install --user ru.max.Unofficial.flatpakref
 flatpak run ru.max.Unofficial

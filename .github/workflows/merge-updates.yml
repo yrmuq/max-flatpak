@@ -1,8 +1,9 @@
 name: Merge dependency updates
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["Trivy & Validation"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -10,14 +11,45 @@ permissions:
 
 jobs:
   merge:
-    if: github.actor == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
-      - name: Merge into main
+      - name: Verify and merge Dependabot PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          gh pr merge "${{ github.event.pull_request.number }}" \
+          set -euo pipefail
+          PR_JSON=$(gh api "repos/${{ github.repository }}/commits/${HEAD_SHA}/pulls" \
+            --jq '[.[] | select(.state == "open" and .draft == false and .base.ref == "main" and .user.login == "dependabot[bot]")]')
+          COUNT=$(printf '%s\n' "$PR_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
+          if [ "$COUNT" -ne 1 ]; then
+            echo "No single eligible open Dependabot PR for $HEAD_SHA (found $COUNT)"
+            exit 0
+          fi
+
+          PR_NUMBER=$(printf '%s\n' "$PR_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["number"])')
+          HEAD_REF=$(printf '%s\n' "$PR_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["head"]["sha"])')
+          if [ "$HEAD_REF" != "$HEAD_SHA" ]; then
+            echo "PR head moved ($HEAD_REF != $HEAD_SHA); skipping merge"
+            exit 1
+          fi
+
+          FILES=$(gh pr view "$PR_NUMBER" --repo "${{ github.repository }}" --json files --jq '.files[].path')
+          for file in $FILES; do
+            case "$file" in
+              .github/workflows/*|.github/dependabot.yml)
+                ;;
+              *)
+                echo "Refusing auto-merge because PR touches unexpected file: $file"
+                exit 1
+                ;;
+            esac
+          done
+
+          gh pr merge "$PR_NUMBER" \
             --repo "${{ github.repository }}" \
             --squash \
             --delete-branch \
