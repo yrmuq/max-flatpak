@@ -270,21 +270,28 @@ jobs:
 
           RESIGNED=false
           for ref in $(ostree --repo=bundle_repo refs); do
-            if ! ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref" >/dev/null 2>&1; then
-              echo "Signing OSTree ref: $ref"
+            rev=$(ostree --repo=bundle_repo rev-parse "$ref")
+            meta="bundle_repo/objects/${rev:0:2}/${rev:2}.commitmeta"
+            if [ ! -s "$meta" ] || ! ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref" | grep -qi "Good signature"; then
+              echo "Signing OSTree ref: $ref ($rev)"
               ostree --repo=bundle_repo gpg-sign --gpg-homedir="$GNUPGHOME" "$ref" "$KEYID"
               RESIGNED=true
             fi
           done
 
           if [ "$RESIGNED" = true ]; then
-            flatpak build-update-repo --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID" bundle_repo
+            ostree --repo=bundle_repo summary --update --gpg-homedir="$GNUPGHOME" --gpg-sign="$KEYID"
           fi
 
+          test -s bundle_repo/summary
+          test -s bundle_repo/summary.sig
           for ref in $(ostree --repo=bundle_repo refs); do
             rev=$(ostree --repo=bundle_repo rev-parse "$ref")
-            test -s "bundle_repo/objects/${rev:0:2}/${rev:2}.commitmeta"
-            ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref" | grep -q "Good signature"
+            meta="bundle_repo/objects/${rev:0:2}/${rev:2}.commitmeta"
+            echo "Verifying $ref ($rev)"
+            test -s "$meta"
+            ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref"
+            ostree --repo=bundle_repo show --gpg-homedir="$GNUPGHOME" "$ref" | grep -qi "Good signature"
           done
 
           rm -rf public_repo
