@@ -98,6 +98,8 @@ jobs:
           python3 - << 'EOF'
           import gzip
           import os
+          import posixpath
+          import re
           import urllib.request
           import xml.etree.ElementTree as ET
 
@@ -128,15 +130,18 @@ jobs:
           for pkg in root.findall("c:package", ns_common):
               name = pkg.findtext("c:name", default="", namespaces=ns_common)
               arch = pkg.findtext("c:arch", default="", namespaces=ns_common)
-              if name != "MAX" or arch != "x86_64":
+              if name.lower() != "max" or arch != "x86_64":
                   continue
               ver_el = pkg.find("c:version", ns_common)
               loc_el = pkg.find("c:location", ns_common)
-              if ver_el is None or loc_el is None:
+              if loc_el is None:
                   continue
-              ver = ver_el.attrib.get("ver", "")
               href = loc_el.attrib.get("href", "")
-              if not ver or not href:
+              if not href:
+                  continue
+              match = re.search(r"MAX-([0-9]+(?:\.[0-9]+)+)", posixpath.basename(href))
+              ver = match.group(1) if match else (ver_el.attrib.get("ver", "") if ver_el is not None else "")
+              if not ver:
                   continue
               key = tuple(int(part) if part.isdigit() else 0 for part in ver.split("."))
               candidates.append((key, ver, href))
