@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -44,7 +44,7 @@ jobs:
 
   triage:
     needs: scan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       pull-requests: write
@@ -66,9 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           ACTUAL_SHA=$(git rev-parse HEAD)
-          if [ "$ACTUAL_SHA" != "$SCANNED_SHA" ]; then
-            echo "Warning: main moved since scan ($SCANNED_SHA -> $ACTUAL_SHA)"
-          fi
+          export ACTUAL_SHA
 
           python3 - << 'EOF'
           import datetime
@@ -115,6 +113,10 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write("\n".join(lines) + "\n")
 
+          if os.environ["ACTUAL_SHA"] != os.environ["SCANNED_SHA"]:
+              print("Skipping waiver cleanup because main moved since the scan")
+              raise SystemExit(0)
+
           ignore_path = pathlib.Path(".trivyignore.yaml")
           if ignore_path.exists():
               today = datetime.date.today()
@@ -153,6 +155,12 @@ jobs:
 
           if ! git status --porcelain -- .trivyignore.yaml | grep -q .; then
             echo "No waiver cleanup PR needed"
+            exit 0
+          fi
+
+          MAIN_SHA=$(gh api "repos/${{ github.repository }}/git/ref/heads/main" --jq .object.sha)
+          if [ "$MAIN_SHA" != "$SCANNED_SHA" ]; then
+            echo "Skipping waiver cleanup because main moved during triage ($SCANNED_SHA -> $MAIN_SHA)"
             exit 0
           fi
 

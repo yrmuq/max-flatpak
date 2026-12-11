@@ -14,7 +14,7 @@ jobs:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Verify and merge Dependabot PR
         env:
@@ -37,20 +37,54 @@ jobs:
             exit 1
           fi
 
-          FILES=$(gh pr view "$PR_NUMBER" --repo "${{ github.repository }}" --json files --jq '.files[].path')
-          for file in $FILES; do
-            case "$file" in
-              .github/workflows/*|.github/dependabot.yml)
-                ;;
-              *)
-                echo "Refusing auto-merge because PR touches unexpected file: $file"
-                exit 1
-                ;;
-            esac
-          done
+          PR_API="repos/${{ github.repository }}/pulls/$PR_NUMBER"
+          gh api --paginate "$PR_API/commits?per_page=100" > "$RUNNER_TEMP/dependabot-commits.json"
+          if ! jq -es --arg sha "$HEAD_SHA" '
+            add | length > 0 and .[-1].sha == $sha and
+            all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)
+          ' "$RUNNER_TEMP/dependabot-commits.json" >/dev/null; then
+            echo "Leaving unverified Dependabot commits for manual review"
+            exit 0
+          fi
+
+          gh api --paginate "$PR_API/files?per_page=100" --jq '.[]' | jq -s . > "$RUNNER_TEMP/dependabot-files.json"
+          if ! python3 - "$RUNNER_TEMP/dependabot-files.json" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          pin = re.compile(r"\s*uses:\s*([\w./-]+)@[a-f0-9]{40}\s+#\s*v?(\d+(?:\.\d+){0,2})\s*")
+
+          def version(value):
+              parts = tuple(map(int, value.split(".")))
+              return parts + (0,) * (3 - len(parts))
+
+          def safe_update(file):
+              if file["status"] != "modified" or not file["filename"].startswith(".github/workflows/"):
+                  return False
+              patch = file.get("patch", "")
+              removed = [pin.fullmatch(line[1:]) for line in patch.splitlines() if line.startswith("-")]
+              added = [pin.fullmatch(line[1:]) for line in patch.splitlines() if line.startswith("+")]
+              if not removed or len(removed) != len(added) or not all(removed + added):
+                  return False
+              for old, new in zip(removed, added):
+                  before, after = version(old[2]), version(new[2])
+                  if old[1] != new[1] or before[0] != after[0] or after <= before:
+                      return False
+              return True
+
+          files = json.loads(Path(sys.argv[1]).read_text())
+          sys.exit(0 if files and all(map(safe_update, files)) else 1)
+          PY
+          then
+            echo "Leaving major or unclassified updates for manual review"
+            exit 0
+          fi
 
           gh pr merge "$PR_NUMBER" \
             --repo "${{ github.repository }}" \
             --squash \
+            --match-head-commit "$HEAD_SHA" \
             --delete-branch \
             --subject "[skip build] Update GitHub Actions"

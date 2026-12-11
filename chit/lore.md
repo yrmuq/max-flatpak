@@ -1,12 +1,13 @@
 # Protected Areas
 
 - Do not add an AppImage build. The repository exists to keep the proprietary messenger inside a Flatpak sandbox, and an AppImage would not provide that isolation.
-- Do not change the application id `ru.max.Unofficial`, the Flatpak branch `master`, the remote name `max-unofficial`, or the update-signing key. Installed clients use them to receive later versions.
+- Do not change the application id `ru.max.Unofficial`, the Flatpak branch `master`, the remote name `max-unofficial`, the Pages update URL, or the update-signing key. Installed clients use them to receive later versions.
 
 # Required Behavior
 
 - Ship the official MAX RPM inside the Flatpak. Do not publish a build that downloads the messenger onto the user's computer.
-- Create the release only after the update repository (including `app`, `appstream`, and `appstream2` refs) is signed and GitHub Pages has deployed. A later scheduled run must rebuild when the release has no `ru.max.Unofficial.flatpakref`.
+- Create the release only after the update repository (including `app`, `appstream`, and `appstream2` refs) is signed and GitHub Pages has deployed. Retry incomplete releases on the next scheduled check.
+- Preserve the published OSTree history before replacing the Pages repository. Stop publication if the existing history cannot be verified or imported so installed clients keep their working update source.
 - Check the upstream package once a day. Do not poll more often.
 - Do not add `dev` or `deps` branches or weekly dependency prereleases. All packaging work and CI updates go on `main`, and releases track upstream RPM versions.
 - A commit that only updates `max-deps.yaml`, `.github/**`, `README.md`, `docs/**`, `chit/**`, `assets/**`, or `.trivyignore.yaml` must not publish a release. Library and action updates are included in the next build; wrapper code changes (`netlink_stub.c`, `run_max.sh`, `ru.max.Unofficial.bundle.yaml`, `.desktop`, `.metainfo.xml`, `krb5.conf`) trigger a rebuild and republish.

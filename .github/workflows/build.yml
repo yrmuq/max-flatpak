@@ -5,6 +5,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Deploy to GitHub Pages and publish a release
+        type: boolean
+        default: false
   schedule:
     - cron: '0 15 * * *'
 
@@ -16,7 +21,8 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -72,7 +78,7 @@ jobs:
   build:
     needs: changes
     if: needs.changes.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -84,13 +90,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder ostree curl cpio rpm2cpio aria2 gnupg python3
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
 
       - name: Fetch latest MAX version
         id: fetch_version
@@ -163,15 +162,43 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.fetch_version.outputs.version }}"
-          ASSETS=$(gh api "repos/${{ github.repository }}/releases/tags/v${VERSION}" --jq '.assets[].name' 2>/dev/null || true)
-          if printf '%s\n' "$ASSETS" | grep -qx 'ru.max.Unofficial.flatpakref'; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Version v$VERSION is already published"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Version v$VERSION is not fully published"
+          TAG="v${{ steps.fetch_version.outputs.version }}"
+          RELEASES=$(gh api --paginate "repos/${{ github.repository }}/releases?per_page=100")
+          ASSETS=$(jq -rs --arg tag "$TAG" '
+            .[][] |
+            select(.tag_name == $tag and (.draft | not)) |
+            .assets[] | select(.state == "uploaded" and .size > 0)
+          ' <<< "$RELEASES")
+          jq -s -r '"has_release=\(any(.[][]; .draft | not))"' <<< "$RELEASES" >> "$GITHUB_OUTPUT"
+
+          NAMES=$(jq -r .name <<< "$ASSETS")
+          COMPLETE=false
+          # Keep the complete release that predates SHA256SUMS until the next upstream version.
+          if grep -qxF MAX.flatpak <<< "$NAMES" && grep -qxF ru.max.Unofficial.flatpakref <<< "$NAMES"; then
+            if grep -qxF SHA256SUMS <<< "$NAMES"; then
+              PUBLISHED=$(gh release download "$TAG" --repo "${{ github.repository }}" --pattern SHA256SUMS --output -)
+              EXPECTED=$(jq -rs '
+                sort_by(.name)[] |
+                select(.name == "MAX.flatpak" or .name == "ru.max.Unofficial.flatpakref") |
+                (.digest | ltrimstr("sha256:")) + "  " + .name
+              ' <<< "$ASSETS")
+              if [[ "$PUBLISHED" == "$EXPECTED" ]]; then
+                COMPLETE=true
+              fi
+            elif [[ "$TAG" == v26.44.1.85905 ]]; then
+              COMPLETE=true
+            fi
           fi
+          echo "exists=$COMPLETE" >> "$GITHUB_OUTPUT"
+          echo "$TAG release complete: $COMPLETE"
+
+      - name: Install dependencies
+        if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder ostree curl cpio rpm2cpio aria2 gnupg python3
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
 
       - name: Download RPM
         if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
@@ -183,9 +210,11 @@ jobs:
           aria2c -x 16 -s 16 -k 1M --connect-timeout=15 --timeout=60 \
             "https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_HREF" -o max.rpm
           test -s max.rpm
-          echo "sha256=$(sha256sum max.rpm | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "size=$(stat -c%s max.rpm)" >> "$GITHUB_OUTPUT"
-          echo "url=https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_HREF" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha256=$(sha256sum max.rpm | awk '{print $1}')"
+            echo "size=$(stat -c%s max.rpm)"
+            echo "url=https://download.max.ru/linux/rpm/el/9/x86_64/$RPM_HREF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Unpack RPM into the bundle tree
         if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
@@ -229,18 +258,28 @@ jobs:
           echo "keyid=$KEYID" >> "$GITHUB_OUTPUT"
 
       - name: Preserve prior OSTree repository history
+        id: history
         if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
+        env:
+          HAS_RELEASE: ${{ steps.check_release.outputs.has_release }}
         run: |
           set -euo pipefail
           GNUPGHOME="$RUNNER_TEMP/gnupg"
           KEYID="${{ steps.gpg.outputs.keyid }}"
           rm -rf bundle_repo
           ostree --repo=bundle_repo init --mode=archive-z2
-          if curl -fsIL "https://yrmuq.github.io/max-flatpak/summary" >/dev/null 2>&1; then
+          STATUS=$(curl --silent --show-error --location --max-time 60 --output /dev/null \
+            --write-out '%{http_code}' 'https://yrmuq.github.io/max-flatpak/summary')
+          if [[ "$STATUS" == 200 ]]; then
             gpg --batch --homedir "$GNUPGHOME" --export "$KEYID" > "$RUNNER_TEMP/repo.gpg"
-            ostree --repo=bundle_repo remote add --gpg-import="$RUNNER_TEMP/repo.gpg" pages "https://yrmuq.github.io/max-flatpak/"
-            ostree --repo=bundle_repo pull --mirror --depth=5 pages app/ru.max.Unofficial/x86_64/master || true
-            ostree --repo=bundle_repo remote delete pages || true
+            ostree --repo=bundle_repo remote add --set=gpg-verify-summary=true \
+              --gpg-import="$RUNNER_TEMP/repo.gpg" pages "https://yrmuq.github.io/max-flatpak/"
+            ostree --repo=bundle_repo pull --mirror --depth=5 pages app/ru.max.Unofficial/x86_64/master
+            ostree --repo=bundle_repo remote delete pages
+            echo "existing=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$STATUS" != 404 || "$HAS_RELEASE" != false ]]; then
+            echo "::error::Cannot read the existing Pages repository (HTTP $STATUS)."
+            exit 1
           fi
 
       - name: Build full Flatpak bundle
@@ -307,12 +346,6 @@ jobs:
           fi
           touch public_repo/.nojekyll
 
-          flatpak remote-delete --user test-max >/dev/null 2>&1 || true
-          flatpak remote-add --user --gpg-import="$RUNNER_TEMP/repo.gpg" test-max "file://$PWD/public_repo"
-          flatpak update --appstream --user test-max
-          flatpak remote-ls --user test-max
-          flatpak remote-delete --user test-max
-
           GPGKEY=$(base64 -w 0 < "$RUNNER_TEMP/repo.gpg")
           cat > ru.max.Unofficial.flatpakref << EOF
           [Flatpak Ref]
@@ -327,37 +360,67 @@ jobs:
           EOF
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
+      - name: Test installation and update before publishing
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          EXISTING_REPO: ${{ steps.history.outputs.existing }}
+        run: |
+          set -euo pipefail
+          APP=ru.max.Unofficial
+          REMOTE=max-unofficial
+          REF="app/$APP/x86_64/master"
+          CANDIDATE="file://$PWD/public_repo"
+          EXPECTED=$(ostree --repo=public_repo rev-parse "$REF")
+          KEY="$RUNNER_TEMP/repo.gpg"
+
+          if [[ "$EXISTING_REPO" == true ]]; then
+            flatpak remote-add --user --gpg-import="$KEY" "$REMOTE" https://yrmuq.github.io/max-flatpak/
+            flatpak install --user --noninteractive -y "$REMOTE" "$REF"
+            mkdir -p "$HOME/.var/app/$APP/data"
+            printf 'preserve me\n' > "$HOME/.var/app/$APP/data/update-test"
+            flatpak remote-modify --user --url="$CANDIDATE" "$REMOTE"
+            flatpak update --user --noninteractive -y "$REF"
+            test "$(flatpak info --user --show-commit "$REF")" = "$EXPECTED"
+            test "$(cat "$HOME/.var/app/$APP/data/update-test")" = "preserve me"
+            flatpak uninstall --user --noninteractive -y --delete-data "$REF"
+            flatpak remote-delete --user "$REMOTE"
+          fi
+
+          flatpak remote-add --user --gpg-import="$KEY" "$REMOTE" "$CANDIDATE"
+          flatpak update --appstream --user "$REMOTE"
+          flatpak install --user --noninteractive -y "$REMOTE" "$REF"
+          test "$(flatpak info --user --show-commit "$REF")" = "$EXPECTED"
+
       - name: Write directory index
         if: steps.sign.outputs.signed == 'true'
         run: python3 pages-index.py
 
       - name: Upload update repository
-        if: steps.sign.outputs.signed == 'true'
+        if: steps.sign.outputs.signed == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish)
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: public_repo
           include-hidden-files: true
 
-      - name: Upload flatpak bundle artifact
+      - name: Generate release checksums
         if: steps.sign.outputs.signed == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: flatpak-bundle
-          path: MAX.flatpak
-          if-no-files-found: error
+        run: sha256sum MAX.flatpak ru.max.Unofficial.flatpakref > SHA256SUMS
 
-      - name: Upload flatpakref artifact
+      - name: Upload release artifacts
         if: steps.sign.outputs.signed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: flatpakref
-          path: ru.max.Unofficial.flatpakref
+          name: release-assets
+          path: |
+            MAX.flatpak
+            ru.max.Unofficial.flatpakref
+            SHA256SUMS
           if-no-files-found: error
 
   deploy:
     needs: build
-    if: needs.build.outputs.signed == 'true'
-    runs-on: ubuntu-latest
+    if: needs.build.outputs.signed == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish)
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       pages: write
@@ -366,15 +429,13 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Download flatpak bundle
+      - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: flatpak-bundle
+          name: release-assets
 
-      - name: Download flatpakref
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: flatpakref
+      - name: Verify release checksums
+        run: sha256sum --check SHA256SUMS
 
       - name: Deploy update repository
         id: deployment
@@ -392,4 +453,7 @@ jobs:
           files: |
             MAX.flatpak
             ru.max.Unofficial.flatpakref
+            SHA256SUMS
+          fail_on_unmatched_files: true
+          preserve_order: true
           token: ${{ secrets.GITHUB_TOKEN }}
