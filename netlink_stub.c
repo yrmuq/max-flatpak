@@ -22,7 +22,13 @@
  * mutexes are turned into recursive ones so the second lock is counted and
  * the matching unlock still releases it. Any remaining EDEADLK is tracked per
  * (mutex, thread) so nested unlocks do not release the mutex prematurely.
- * File locks that hit EDEADLK are retried briefly instead.
+ * MAX also keeps an active PipeWire/PulseAudio playback stream open after
+ * calls or finished notification sounds: MediaPlayer::Context::stopNotificationSound
+ * calls QMediaPlayer::pause() instead of stop(), and Qt 6.12's FFmpeg media
+ * plugin does not reset or destroy QAudioSink on pause() or EndOfMedia.
+ * Detaching QAudioOutput when QMediaPlayer enters StoppedState (and turning
+ * notification pause() into stop()) causes AudioRenderer to reset/delete
+ * QAudioSink immediately, while re-attaching it transparently before play().
  */
 
 static int (*real_bind)(int, const struct sockaddr *, socklen_t);
@@ -34,16 +40,21 @@ static int (*real_unlock)(pthread_mutex_t *);
 static int (*real_fcntl)(int, int, ...);
 static int (*real_fcntl64)(int, int, ...);
 
-static void *resolve_sym(void *slot, const char *name)
+static void *resolve_sym_in(void *slot, void *handle, const char *name)
 {
     void *fn = __atomic_load_n((void **)slot, __ATOMIC_ACQUIRE);
 
     if (!fn) {
-        fn = dlsym(RTLD_NEXT, name);
+        fn = dlsym(handle, name);
         if (fn)
             __atomic_store_n((void **)slot, fn, __ATOMIC_RELEASE);
     }
     return fn;
+}
+
+static void *resolve_sym(void *slot, const char *name)
+{
+    return resolve_sym_in(slot, RTLD_NEXT, name);
 }
 
 __attribute__((constructor)) static void init_syms(void)
@@ -143,15 +154,15 @@ struct deadlock_entry {
 static atomic_flag deadlock_guard = ATOMIC_FLAG_INIT;
 static struct deadlock_entry deadlock_table[DEADLOCK_SLOTS];
 
-static void spin_lock(void)
+static void flag_lock(atomic_flag *guard)
 {
-    while (atomic_flag_test_and_set_explicit(&deadlock_guard, memory_order_acquire))
+    while (atomic_flag_test_and_set_explicit(guard, memory_order_acquire))
         ;
 }
 
-static void spin_unlock(void)
+static void flag_unlock(atomic_flag *guard)
 {
-    atomic_flag_clear_explicit(&deadlock_guard, memory_order_release);
+    atomic_flag_clear_explicit(guard, memory_order_release);
 }
 
 static void record_extra_lock(pthread_mutex_t *mutex)
@@ -160,7 +171,7 @@ static void record_extra_lock(pthread_mutex_t *mutex)
     int free_idx = -1;
     int i;
 
-    spin_lock();
+    flag_lock(&deadlock_guard);
     for (i = 0; i < DEADLOCK_SLOTS; i++) {
         if (deadlock_table[i].extra_depth == 0) {
             if (free_idx < 0)
@@ -170,7 +181,7 @@ static void record_extra_lock(pthread_mutex_t *mutex)
         if (deadlock_table[i].mutex == mutex &&
             pthread_equal(deadlock_table[i].owner, self)) {
             deadlock_table[i].extra_depth++;
-            spin_unlock();
+            flag_unlock(&deadlock_guard);
             return;
         }
     }
@@ -179,7 +190,7 @@ static void record_extra_lock(pthread_mutex_t *mutex)
         deadlock_table[free_idx].owner = self;
         deadlock_table[free_idx].extra_depth = 1;
     }
-    spin_unlock();
+    flag_unlock(&deadlock_guard);
 }
 
 static int consume_extra_unlock(pthread_mutex_t *mutex)
@@ -187,7 +198,7 @@ static int consume_extra_unlock(pthread_mutex_t *mutex)
     pthread_t self = pthread_self();
     int i;
 
-    spin_lock();
+    flag_lock(&deadlock_guard);
     for (i = 0; i < DEADLOCK_SLOTS; i++) {
         if (deadlock_table[i].extra_depth > 0 &&
             deadlock_table[i].mutex == mutex &&
@@ -195,11 +206,11 @@ static int consume_extra_unlock(pthread_mutex_t *mutex)
             deadlock_table[i].extra_depth--;
             if (deadlock_table[i].extra_depth == 0)
                 deadlock_table[i].mutex = NULL;
-            spin_unlock();
+            flag_unlock(&deadlock_guard);
             return 1;
         }
     }
-    spin_unlock();
+    flag_unlock(&deadlock_guard);
     return 0;
 }
 
@@ -336,4 +347,331 @@ int fcntl64(int fd, int cmd, ...)
     if (!fn)
         fn = resolve_sym(&real_fcntl, "fcntl");
     return call_fcntl_fn(fn, fd, cmd, has_arg, arg);
+}
+
+#define PLAYER_SLOTS 128
+
+struct player_entry {
+    void *player;
+    void *saved_output;
+    int is_notification;
+    int detached;
+    unsigned long seq;
+};
+
+static atomic_flag player_guard = ATOMIC_FLAG_INIT;
+static struct player_entry player_table[PLAYER_SLOTS];
+static unsigned long player_seq;
+static int tracked_players_active;
+static __thread int in_qt_hook;
+
+static void (*real_mp_ctor_c1)(void *, void *);
+static void (*real_mp_ctor_c2)(void *, void *);
+static void (*real_mp_dtor_d1)(void *);
+static void (*real_mp_dtor_d2)(void *);
+static void (*real_mp_set_audio_output)(void *, void *);
+static void *(*real_mp_audio_output)(const void *);
+static void (*real_mp_set_loops)(void *, int);
+static void (*real_mp_play)(void *);
+static void (*real_mp_pause)(void *);
+static void (*real_mp_stop)(void *);
+static void (*real_qao_dtor_d1)(void *);
+static void (*real_qao_dtor_d2)(void *);
+static void (*real_qmeta_activate)(void *, const void *, int, void **);
+static const void *cached_mp_meta;
+
+static int find_player_idx_locked(const void *player)
+{
+    int i;
+
+    for (i = 0; i < PLAYER_SLOTS; i++) {
+        if (player_table[i].player == player)
+            return i;
+    }
+    return -1;
+}
+
+static struct player_entry *ensure_player_slot_locked(void *player)
+{
+    int idx = find_player_idx_locked(player);
+    int evict_idx = 0;
+    int i;
+
+    if (idx >= 0) {
+        player_table[idx].seq = ++player_seq;
+        return &player_table[idx];
+    }
+
+    for (i = 0; i < PLAYER_SLOTS; i++) {
+        if (player_table[i].player == NULL) {
+            idx = i;
+            break;
+        }
+        if (player_table[i].seq < player_table[evict_idx].seq)
+            evict_idx = i;
+    }
+    if (idx < 0)
+        idx = evict_idx;
+    else
+        __atomic_add_fetch(&tracked_players_active, 1, __ATOMIC_RELAXED);
+
+    memset(&player_table[idx], 0, sizeof(player_table[idx]));
+    player_table[idx].player = player;
+    player_table[idx].seq = ++player_seq;
+    return &player_table[idx];
+}
+
+static void reset_player_slot(void *player)
+{
+    struct player_entry *entry;
+
+    flag_lock(&player_guard);
+    entry = ensure_player_slot_locked(player);
+    entry->saved_output = NULL;
+    entry->is_notification = 0;
+    entry->detached = 0;
+    flag_unlock(&player_guard);
+}
+
+static void remove_player_slot(void *player)
+{
+    int idx;
+
+    flag_lock(&player_guard);
+    idx = find_player_idx_locked(player);
+    if (idx >= 0) {
+        memset(&player_table[idx], 0, sizeof(player_table[idx]));
+        __atomic_sub_fetch(&tracked_players_active, 1, __ATOMIC_RELAXED);
+    }
+    flag_unlock(&player_guard);
+}
+
+static void drop_saved_output(void *output)
+{
+    int i;
+
+    if (!output)
+        return;
+    flag_lock(&player_guard);
+    for (i = 0; i < PLAYER_SLOTS; i++) {
+        if (player_table[i].player && player_table[i].saved_output == output) {
+            player_table[i].saved_output = NULL;
+            player_table[i].detached = 0;
+        }
+    }
+    flag_unlock(&player_guard);
+}
+
+static void reattach_audio_output(void *player)
+{
+    void (*set_out)(void *, void *) =
+        resolve_sym(&real_mp_set_audio_output, "_ZN12QMediaPlayer14setAudioOutputEP12QAudioOutput");
+    void *out = NULL;
+    int idx;
+
+    if (!set_out)
+        return;
+
+    flag_lock(&player_guard);
+    idx = find_player_idx_locked(player);
+    if (idx >= 0 && player_table[idx].detached && player_table[idx].saved_output) {
+        out = player_table[idx].saved_output;
+        player_table[idx].detached = 0;
+        player_table[idx].seq = ++player_seq;
+    }
+    flag_unlock(&player_guard);
+
+    if (out) {
+        in_qt_hook++;
+        set_out(player, out);
+        in_qt_hook--;
+    }
+}
+
+static void detach_audio_output(void *player)
+{
+    static int printed_detach;
+    void (*set_out)(void *, void *) =
+        resolve_sym(&real_mp_set_audio_output, "_ZN12QMediaPlayer14setAudioOutputEP12QAudioOutput");
+    int idx;
+    int should_detach = 0;
+
+    if (!set_out || in_qt_hook > 0)
+        return;
+
+    flag_lock(&player_guard);
+    idx = find_player_idx_locked(player);
+    if (idx >= 0 && !player_table[idx].detached && player_table[idx].saved_output) {
+        player_table[idx].detached = 1;
+        player_table[idx].seq = ++player_seq;
+        should_detach = 1;
+    }
+    flag_unlock(&player_guard);
+
+    if (should_detach) {
+        note_once(&printed_detach, "max-stub: ",
+                  "detached QAudioOutput on stopped QMediaPlayer to release audio stream");
+        in_qt_hook++;
+        set_out(player, NULL);
+        in_qt_hook--;
+    }
+}
+
+void _ZN12QMediaPlayerC1EP7QObject(void *self, void *parent)
+{
+    void (*fn)(void *, void *) =
+        resolve_sym(&real_mp_ctor_c1, "_ZN12QMediaPlayerC1EP7QObject");
+
+    fn(self, parent);
+    reset_player_slot(self);
+}
+
+void _ZN12QMediaPlayerC2EP7QObject(void *self, void *parent)
+{
+    void (*fn)(void *, void *) =
+        resolve_sym(&real_mp_ctor_c2, "_ZN12QMediaPlayerC2EP7QObject");
+
+    fn(self, parent);
+    reset_player_slot(self);
+}
+
+void _ZN12QMediaPlayerD1Ev(void *self)
+{
+    void (*fn)(void *) = resolve_sym(&real_mp_dtor_d1, "_ZN12QMediaPlayerD1Ev");
+
+    remove_player_slot(self);
+    fn(self);
+}
+
+void _ZN12QMediaPlayerD2Ev(void *self)
+{
+    void (*fn)(void *) = resolve_sym(&real_mp_dtor_d2, "_ZN12QMediaPlayerD2Ev");
+
+    remove_player_slot(self);
+    fn(self);
+}
+
+void _ZN12QAudioOutputD1Ev(void *self)
+{
+    void (*fn)(void *) = resolve_sym(&real_qao_dtor_d1, "_ZN12QAudioOutputD1Ev");
+
+    drop_saved_output(self);
+    fn(self);
+}
+
+void _ZN12QAudioOutputD2Ev(void *self)
+{
+    void (*fn)(void *) = resolve_sym(&real_qao_dtor_d2, "_ZN12QAudioOutputD2Ev");
+
+    drop_saved_output(self);
+    fn(self);
+}
+
+void _ZN12QMediaPlayer14setAudioOutputEP12QAudioOutput(void *self, void *output)
+{
+    void (*fn)(void *, void *) =
+        resolve_sym(&real_mp_set_audio_output, "_ZN12QMediaPlayer14setAudioOutputEP12QAudioOutput");
+
+    if (in_qt_hook == 0) {
+        struct player_entry *entry;
+
+        flag_lock(&player_guard);
+        entry = ensure_player_slot_locked(self);
+        entry->saved_output = output;
+        entry->detached = 0;
+        flag_unlock(&player_guard);
+    }
+    fn(self, output);
+}
+
+void *_ZNK12QMediaPlayer11audioOutputEv(const void *self)
+{
+    void *(*fn)(const void *) =
+        resolve_sym(&real_mp_audio_output, "_ZNK12QMediaPlayer11audioOutputEv");
+    void *saved = NULL;
+    int idx;
+
+    flag_lock(&player_guard);
+    idx = find_player_idx_locked(self);
+    if (idx >= 0 && player_table[idx].detached)
+        saved = player_table[idx].saved_output;
+    flag_unlock(&player_guard);
+
+    if (saved)
+        return saved;
+    return fn(self);
+}
+
+void _ZN12QMediaPlayer8setLoopsEi(void *self, int loops)
+{
+    void (*fn)(void *, int) =
+        resolve_sym(&real_mp_set_loops, "_ZN12QMediaPlayer8setLoopsEi");
+    struct player_entry *entry;
+
+    flag_lock(&player_guard);
+    entry = ensure_player_slot_locked(self);
+    entry->is_notification = 1;
+    flag_unlock(&player_guard);
+
+    fn(self, loops);
+}
+
+void _ZN12QMediaPlayer4playEv(void *self)
+{
+    void (*fn)(void *) = resolve_sym(&real_mp_play, "_ZN12QMediaPlayer4playEv");
+
+    reattach_audio_output(self);
+    fn(self);
+}
+
+void _ZN12QMediaPlayer5pauseEv(void *self)
+{
+    static int printed_notif_stop;
+    void (*pause_fn)(void *) = resolve_sym(&real_mp_pause, "_ZN12QMediaPlayer5pauseEv");
+    void (*stop_fn)(void *) = resolve_sym(&real_mp_stop, "_ZN12QMediaPlayer4stopEv");
+    int is_notif = 0;
+    int idx;
+
+    flag_lock(&player_guard);
+    idx = find_player_idx_locked(self);
+    if (idx >= 0)
+        is_notif = player_table[idx].is_notification;
+    flag_unlock(&player_guard);
+
+    if (is_notif && stop_fn) {
+        note_once(&printed_notif_stop, "max-stub: ",
+                  "stopped call notification QMediaPlayer instead of pausing");
+        stop_fn(self);
+        detach_audio_output(self);
+        return;
+    }
+    pause_fn(self);
+}
+
+void _ZN12QMediaPlayer4stopEv(void *self)
+{
+    void (*fn)(void *) = resolve_sym(&real_mp_stop, "_ZN12QMediaPlayer4stopEv");
+
+    fn(self);
+    detach_audio_output(self);
+}
+
+void _ZN11QMetaObject8activateEP7QObjectPKS_iPPv(void *sender, const void *m,
+                                                  int local_signal_index, void **argv)
+{
+    void (*fn)(void *, const void *, int, void **) =
+        resolve_sym(&real_qmeta_activate, "_ZN11QMetaObject8activateEP7QObjectPKS_iPPv");
+
+    fn(sender, m, local_signal_index, argv);
+
+    if (in_qt_hook == 0 &&
+        local_signal_index == 1 &&
+        m != NULL &&
+        __atomic_load_n(&tracked_players_active, __ATOMIC_RELAXED) > 0) {
+        const void *mp_meta =
+            resolve_sym_in(&cached_mp_meta, RTLD_DEFAULT, "_ZN12QMediaPlayer16staticMetaObjectE");
+
+        if (m == mp_meta && argv && argv[1] && *(const int *)argv[1] == 0)
+            detach_audio_output(sender);
+    }
 }
