@@ -48,9 +48,11 @@ modules:
         install -Dm644 ru.max.Unofficial.png "/app/share/icons/hicolor/${ICON_SIZE}/apps/ru.max.Unofficial.png"
       - install -Dm644 krb5.conf /app/etc/krb5.conf
       - gcc -shared -fPIC -O2 -o /app/lib/libnetlink-stub.so netlink_stub.c -ldl
+      - g++ -std=c++17 -shared -fPIC -O2 -Iqt-headers -Iqt-headers/QtCore -Iqt-headers/QtGui audio.cpp -o /app/lib/libmax-audio.so
       - mkdir -p /app/opt
       - cp -a max-payload /app/opt/max
       - test -x /app/opt/max/bin/max
+      - g++ -std=c++17 -shared -fPIC -O2 -Iqt-headers -Iqt-headers/QtCore -Iqt-headers/QtGui audio.cpp -o /app/lib/libmax-audio.so
       - mkdir -p /app/opt/max/lib64
       - ln -sfn ../bin/max-service/lib64/libpulsecommon-14.0.so /app/opt/max/lib64/libpulsecommon-14.0.so
     sources:
@@ -58,6 +60,11 @@ modules:
         path: run_max.sh
       - type: file
         path: netlink_stub.c
+      - type: file
+        path: audio.cpp
+      - type: dir
+        path: stage/qt-headers
+        dest: qt-headers
       - type: file
         path: ru.max.Unofficial.desktop
       - type: file

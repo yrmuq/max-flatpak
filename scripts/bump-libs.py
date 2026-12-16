@@ -22,7 +22,7 @@ def gitlab_project(url):
     return urllib.request.quote(path, safe="")
 
 
-def latest_tag(url, prefix):
+def latest_tag(url, prefix, current):
     project = gitlab_project(url)
     tags = []
     page = "1"
@@ -38,13 +38,13 @@ def latest_tag(url, prefix):
         page = next_page
 
     best = None
-    best_key = None
+    best_key = current
     for tag in tags:
         match = re.fullmatch(re.escape(prefix) + r"(\d+(?:\.\d+)*)", tag["name"])
         if not match:
             continue
         key = tuple(int(part) for part in match.group(1).split("."))
-        if best_key is None or key > best_key:
+        if key[:2] == current[:2] and key > best_key:
             best_key = key
             best = tag
     return best
@@ -57,7 +57,7 @@ for match in list(re.finditer(
 )):
     url, tag = match.group(2), match.group(5)
     prefix = re.sub(r"\d+(?:\.\d+)*$", "", tag)
-    latest = latest_tag(url, prefix)
+    latest = latest_tag(url, prefix, tuple(map(int, tag[len(prefix):].split("."))))
     if latest is None or latest["name"] == tag:
         continue
     replacement = f"{match.group(1)}{latest['commit']['id']}{match.group(4)}{latest['name']}"
@@ -78,7 +78,7 @@ if current:
         key=lambda value: tuple(int(part) for part in value.split(".")),
     )
     # shortcut: stay on this krb5 series, a new series needs a compiler check
-    if versions and versions[-1] != version:
+    if versions and tuple(map(int, versions[-1].split("."))) > tuple(map(int, version.split("."))):
         new_version = versions[-1]
         new_url = f"https://kerberos.org/dist/krb5/{series}/krb5-{new_version}.tar.gz"
         tarball, _ = fetch(new_url)

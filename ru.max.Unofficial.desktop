@@ -7,5 +7,5 @@ Icon=ru.max.Unofficial
 Terminal=false
 Categories=Network;InstantMessaging;
 MimeType=x-scheme-handler/max;
-StartupWMClass=MAX
+StartupWMClass=max
 StartupNotify=true

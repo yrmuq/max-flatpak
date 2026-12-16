@@ -19,8 +19,10 @@
 
 # Compatibility Workarounds
 
-- `netlink_stub.c` binds `NETLINK_ROUTE` sockets without multicast groups. The sandbox cannot grant `CAP_NET_ADMIN`, and MAX aborts when that bind fails. Remove the stub if upstream stops requiring the socket. Interface-change notices do not arrive while it is used.
-- The same library turns error-checking mutexes into recursive ones, tracks recursive depth for any remaining same-thread `EDEADLK`, and retries a deadlocked file lock. MAX aborts on that error instead of catching it. Remove this if upstream stops aborting, or if the workaround itself leaves a lock stuck.
+- Try the requested NETLINK_ROUTE subscription first. MAX aborts on denied subscriptions, so retry only permission failures without groups and keep the requested port. The fallback loses interface change notices.
+- MAX aborts on same-thread EDEADLK. Count nested locks per thread for callers in the executable only. Library callers need native error-checking semantics. Retire this and the file lock retries once upstream tolerates these errors.
+- Paused call sounds and finished media can leave a playback stream active. Observe Qt playback state on the player thread, preserve the position and track the output weakly. Loop count does not identify a notification. Retest against the RPM's Qt before removing this workaround.
+- Keep the exact source SHA in release notes because several wrapper builds may share one upstream tag. Compare the signed RPM digest and wrapper inputs to retry missing builds without releasing dependency-only changes.
 - `run_max.sh` forces the `xcb` platform and clears `SESSION_MANAGER`. The official package has no Wayland plugin, and the host session manager is outside the sandbox. Drop the `xcb` force if upstream ships a Wayland plugin.
 - The build links `libpulsecommon-14.0.so` to the path the call binary expects. Remove the link if upstream ships that file there.
 - `max-deps.yaml` builds `libXaw`, `libXmu`, `libXRes`, `libfontenc`, `font-util`, and `krb5` because the binary needs them and the Flatpak runtime does not include them. Drop a library when a newer RPM no longer links it. The Kerberos ticket cache is set to `KCM:`, and that daemon is not running, so Kerberos login is not expected to work.

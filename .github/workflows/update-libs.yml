@@ -17,6 +17,23 @@ jobs:
       - name: Check library versions
         run: python3 scripts/bump-libs.py
 
+      - name: Compile updated libraries before accepting the pins
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- max-deps.yaml; then exit 0; fi
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder python3-yaml
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+          python3 - <<'PY'
+          import yaml
+          from pathlib import Path
+          manifest = yaml.safe_load(Path("ru.max.Unofficial.bundle.yaml").read_text())
+          manifest["modules"] = ["max-deps.yaml"]
+          Path("check.yaml").write_text(yaml.safe_dump(manifest))
+          PY
+          flatpak-builder --user --build-only --force-clean build_dir check.yaml
+
       - name: Commit library updates
         run: |
           if git diff --quiet -- max-deps.yaml; then
