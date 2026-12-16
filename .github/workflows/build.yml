@@ -246,8 +246,8 @@ jobs:
           python3 -m tarfile --filter data -e candidate.tar
           ostree --repo=unsigned fsck
           ostree --repo=unsigned rev-parse app/ru.max.Unofficial/x86_64/master
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/packaging/update-key.gpg?ref=$GITHUB_SHA" > "$RUNNER_TEMP/repo.gpg"
+          gh api "repos/$GITHUB_REPOSITORY/contents/packaging/update-key.gpg?ref=$GITHUB_SHA" \
+            --jq .content | base64 --decode > "$RUNNER_TEMP/repo.gpg"
           echo "37d0d20359626399837440247e8f02842adb024125c1965d6937151941e60ac9  $RUNNER_TEMP/repo.gpg" | sha256sum -c -
 
       - name: Preserve prior OSTree repository history
