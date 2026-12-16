@@ -52,7 +52,6 @@ modules:
       - mkdir -p /app/opt
       - cp -a max-payload /app/opt/max
       - test -x /app/opt/max/bin/max
-      - g++ -std=c++17 -shared -fPIC -O2 -Iqt-headers -Iqt-headers/QtCore -Iqt-headers/QtGui audio.cpp -o /app/lib/libmax-audio.so
       - mkdir -p /app/opt/max/lib64
       - ln -sfn ../bin/max-service/lib64/libpulsecommon-14.0.so /app/opt/max/lib64/libpulsecommon-14.0.so
     sources:

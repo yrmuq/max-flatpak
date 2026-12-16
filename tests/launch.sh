@@ -3,6 +3,16 @@ set -euo pipefail
 app=ru.max.Unofficial
 log=$(mktemp)
 trap 'flatpak kill "$app" 2>/dev/null || true; cat "$log"; rm -f "$log"' EXIT
+# Keep CI keyring files separate from the Flatpak user installation.
+keyring=$(mktemp -d)
+export GNOME_KEYRING_CONTROL="$keyring"
+printf '%s' "$(openssl rand -hex 24)" |
+    XDG_DATA_HOME="$keyring" gnome-keyring-daemon --unlock --components=secrets --control-directory="$keyring"
+XDG_DATA_HOME="$keyring" gnome-keyring-daemon --start --components=secrets --control-directory="$keyring"
+printf '%s' smoke | timeout 10 secret-tool store --label=MAX-CI app max-test
+test "$(timeout 10 secret-tool lookup app max-test)" = smoke
+secret-tool clear app max-test
+
 flatpak run --user --env=QT_QPA_PLATFORM=wayland "$app" >"$log" 2>&1 &
 pid=$!
 for _ in {1..60}; do

@@ -144,7 +144,7 @@ jobs:
         if: github.event_name != 'schedule' || steps.check_release.outputs.exists != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder ostree curl cpio rpm2cpio rpm aria2 gnupg python3 qt6-base-dev qt6-multimedia-dev xvfb xauth xdotool x11-utils dbus-x11
+          sudo apt-get install -y flatpak flatpak-builder ostree curl cpio rpm2cpio rpm aria2 gnupg python3 qt6-base-dev qt6-multimedia-dev xvfb xauth xdotool x11-utils dbus-x11 gnome-keyring libsecret-tools pulseaudio pulseaudio-utils
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
 
@@ -188,17 +188,22 @@ jobs:
         run: |
           set -euo pipefail
           flatpak-builder --user --force-clean --repo=unsigned build_dir ru.max.Unofficial.bundle.yaml
-          flatpak build-bundle unsigned candidate.flatpak ru.max.Unofficial master
-          flatpak install --user --bundle --noninteractive -y candidate.flatpak
+          # Only the local, not-yet-signed candidate uses this throwaway remote.
+          flatpak remote-add --user --no-gpg-verify candidate "file://$PWD/unsigned"
+          flatpak install --user --noninteractive -y candidate app/ru.max.Unofficial/x86_64/master
+          test "$(flatpak info --user --show-commit ru.max.Unofficial)" = "$(ostree --repo=unsigned rev-parse app/ru.max.Unofficial/x86_64/master)"
+          pulseaudio --start --exit-idle-time=-1
+          pactl info
           bash tests/check.sh ru.max.Unofficial
           xvfb-run -a dbus-run-session -- bash tests/launch.sh
-          echo "digest=$(sha256sum candidate.flatpak | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          tar -cf candidate.tar unsigned/objects unsigned/refs/heads/app
+          echo "digest=$(sha256sum candidate.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.bundle.outputs.digest != ''
         with:
           name: unsigned-${{ github.sha }}
-          path: candidate.flatpak
+          path: candidate.tar
           compression-level: 0
           if-no-files-found: error
 
@@ -234,11 +239,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          echo "$DIGEST  candidate.flatpak" | sha256sum -c -
+          echo "$DIGEST  candidate.tar" | sha256sum -c -
           sudo apt-get update
           sudo apt-get install -y flatpak ostree gnupg
           ostree --repo=unsigned init --mode=archive-z2
-          flatpak build-import-bundle unsigned candidate.flatpak
+          python3 -m tarfile --filter data -e candidate.tar
+          ostree --repo=unsigned fsck
           ostree --repo=unsigned rev-parse app/ru.max.Unofficial/x86_64/master
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/packaging/update-key.gpg?ref=$GITHUB_SHA" > "$RUNNER_TEMP/repo.gpg"
