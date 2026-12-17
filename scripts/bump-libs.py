@@ -83,7 +83,9 @@ if current:
         new_url = f"https://kerberos.org/dist/krb5/{series}/krb5-{new_version}.tar.gz"
         tarball, _ = fetch(new_url)
         digest = hashlib.sha256(tarball).hexdigest()
-        text = text.replace(current.group(1), new_url, 1).replace(current.group(4), digest, 1)
+        # Keep the source and its mirrors on the same verified archive.
+        text = text.replace(f"krb5-{version}.tar.gz", f"krb5-{new_version}.tar.gz")
+        text = text.replace(current.group(4), digest, 1)
         changed = True
         print(f"krb5 {version} -> {new_version}")
 
