@@ -3,6 +3,8 @@
 | Code | Meaning / Cause |
 | --- | --- |
 | MAX-A01 | The multimedia observer could not load. The loader message identifies the missing library or symbol. |
+| MAX-K01 | A Kerberos source request failed or returned unusable data. The log shows the URL, attempt and cause. |
+| MAX-K02 | Both Kerberos sources failed twice. The updater stopped without writing dependency changes. |
 | MAX-L01 | The operating system still reports a file lock deadlock after bounded retries. |
 | MAX-N01 | The sandbox denied a route multicast subscription. The socket works without interface change notifications. |
 | MAX-R01 | The signing key, repository metadata or RPM differs from its expected SHA256. |

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Bump bundled libraries inside their current series. Does not publish a release."""
+import gzip
 import hashlib
+import http.client
 import json
 import re
+import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 YAML = Path("max-deps.yaml")
@@ -11,10 +15,33 @@ HEADERS = {"User-Agent": "max-flatpak-updater/1.0"}
 text = YAML.read_text()
 
 
-def fetch(url):
+def fetch(url, timeout=60):
     req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=60) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.read(), response.headers
+
+
+def fetch_krb5(series, filename=""):
+    sources = ("https://kerberos.org/dist", "https://web.mit.edu/kerberos/dist")
+    for attempt in range(2):
+        if attempt:
+            time.sleep(3)
+        for base in sources:
+            url = f"{base}/krb5/{series}/{filename}"
+            try:
+                data, _ = fetch(url, timeout=60 if filename else 15)
+                if filename:
+                    if not gzip.decompress(data):
+                        raise ValueError("empty archive")
+                    return data
+                page = data.decode("utf-8", "replace")
+                versions = re.findall(rf"krb5-({re.escape(series)}\.\d+)\.tar\.gz", page)
+                if not versions:
+                    raise ValueError("no matching releases")
+                return versions
+            except (OSError, http.client.HTTPException, EOFError, zlib.error, ValueError) as error:
+                print(f"MAX-K01: {url} (attempt {attempt + 1}): {error}", flush=True)
+    raise RuntimeError(f"MAX-K02: all sources failed for krb5/{series}/{filename}")
 
 
 def gitlab_project(url):
@@ -71,17 +98,10 @@ current = re.search(
 )
 if current:
     series, version = current.group(2), current.group(3)
-    page_bytes, _ = fetch(f"https://kerberos.org/dist/krb5/{series}/")
-    page = page_bytes.decode("utf-8", "replace")
-    versions = sorted(
-        {found for found in re.findall(rf"krb5-({re.escape(series)}\.\d+)\.tar\.gz", page)},
-        key=lambda value: tuple(int(part) for part in value.split(".")),
-    )
+    new_version = max(fetch_krb5(series), key=lambda value: tuple(map(int, value.split("."))))
     # shortcut: stay on this krb5 series, a new series needs a compiler check
-    if versions and tuple(map(int, versions[-1].split("."))) > tuple(map(int, version.split("."))):
-        new_version = versions[-1]
-        new_url = f"https://kerberos.org/dist/krb5/{series}/krb5-{new_version}.tar.gz"
-        tarball, _ = fetch(new_url)
+    if tuple(map(int, new_version.split("."))) > tuple(map(int, version.split("."))):
+        tarball = fetch_krb5(series, f"krb5-{new_version}.tar.gz")
         digest = hashlib.sha256(tarball).hexdigest()
         # Keep the source and its mirrors on the same verified archive.
         text = text.replace(f"krb5-{version}.tar.gz", f"krb5-{new_version}.tar.gz")
