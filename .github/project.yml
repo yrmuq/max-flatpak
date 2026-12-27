@@ -1,0 +1,27 @@
+profile: flatpak-wrapper
+name: MAX
+id: ru.max.Unofficial
+ecosystem: rpm
+architectures: [x86_64]
+formats: [flatpak]
+versions: []
+inputs:
+  - audio.cpp
+  - netlink_stub.c
+  - run_max.sh
+  - krb5.conf
+  - ru.max.Unofficial.desktop
+  - ru.max.Unofficial.metainfo.xml
+  - ru.max.Unofficial.bundle.yaml
+desktop:
+  manifest: ru.max.Unofficial.bundle.yaml
+  remote: max-unofficial
+  url: https://yrmuq.github.io/max-flatpak/
+  key: packaging/update-key.gpg
+  key_sha256: 37d0d20359626399837440247e8f02842adb024125c1965d6937151941e60ac9
+  libraries: max-deps.yaml
+commands:
+  check: bash scripts/check.sh
+  resolve: python3 scripts/upstream.py
+  prepare: bash scripts/prepare.sh
+  test: bash tests/installed.sh

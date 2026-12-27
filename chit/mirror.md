@@ -1,1 +1,1 @@
-version 5.3 / 11.12.26
+<!-- max-flatpak. Record only fully verified project modules. -->

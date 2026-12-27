@@ -7,12 +7,16 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   update:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
 
       - name: Check library versions
         run: python3 scripts/bump-libs.py
@@ -35,6 +39,8 @@ jobs:
           flatpak-builder --user --build-only --force-clean build_dir check.yaml
 
       - name: Commit library updates
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if git diff --quiet -- max-deps.yaml; then
             echo "No library updates"
@@ -44,4 +50,4 @@ jobs:
           git config user.email "76932153+yrmuq@users.noreply.github.com"
           git add max-deps.yaml
           git commit -m "Update bundled libraries" -m "[skip build]"
-          git push
+          bash scripts/verify-main.sh

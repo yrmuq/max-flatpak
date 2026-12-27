@@ -10,8 +10,10 @@
 - Preserve the published OSTree history before replacing the Pages repository. Stop publication if the existing history cannot be verified or imported so installed clients keep their working update source.
 - Check the upstream package once a day. Do not poll more often.
 - Do not add `dev` or `deps` branches or weekly dependency prereleases. All packaging work and CI updates go on `main`, and releases track upstream RPM versions.
-- A commit that only updates `max-deps.yaml`, `.github/**`, `README.md`, `docs/**`, `chit/**`, `assets/**`, or `.trivyignore.yaml` must not publish a release. Library and action updates are included in the next build; wrapper code changes (`netlink_stub.c`, `run_max.sh`, `ru.max.Unofficial.bundle.yaml`, `.desktop`, `.metainfo.xml`, `krb5.conf`) trigger a rebuild and republish.
-- Automatically merge Dependabot PRs into `main` only after CI validation and Trivy checks pass.
+- A commit that only updates `max-deps.yaml`, `.github/**`, `README.md`, `docs/**`, `chit/**`, `assets/**`, `renovate.json` or `.trivyignore.yaml` must not publish a release. Library and action updates are included in the next build; wrapper code changes (`audio.cpp`, `netlink_stub.c`, `run_max.sh`, `ru.max.Unofficial.bundle.yaml`, `.desktop`, `.metainfo.xml`, `krb5.conf`) trigger a rebuild and republish.
+- Only merge compatible Renovate updates after wrapper validation and security checks pass on the proposed commit. Check the same commit before direct promotion to main.
+- Never edit or independently upgrade the vendor payload. The separate library updater only manages the libraries added by the wrapper.
+- After withdrawal, block unattended re-publication of the same upstream version until a verified fix is explicitly released. Never withdraw on a network or CI failure.
 - Keep `README.md` in Russian (primary target audience) and keep `<img src="assets/screenshot.webp" alt="screenshot" width="59%">` in place per explicit user request until the screenshot file is uploaded.
 - Keep login data in the application's own data directory and allow both the freedesktop secret service and KWallet, so GNOME and KDE can restore the session.
 - Keep access to camera and microphone device nodes. Calls need them, and removing that access breaks a call without opening the user's files.

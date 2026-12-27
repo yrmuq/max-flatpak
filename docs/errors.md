@@ -15,3 +15,8 @@
 | MAX-S01 | The packaged MAX executable is missing or cannot be executed. |
 | MAX-S02 | A required wrapper library is missing or unreadable. |
 | MAX-S03 | The X11 launch check did not observe a visible MAX window before the deadline. |
+| MAX-P01 | The authenticated package could not be staged or its required client files changed. |
+| MAX-V01 | Wrapper validation failed at the line indicated in the log. |
+| MAX-V02 | The release trigger and wrapper input list disagree. |
+| MAX-V03 | A wrapper diagnostic is missing from the catalog or listed twice. |
+| MAX-V04 | GitHub did not start validation for the exact proposed commit. |

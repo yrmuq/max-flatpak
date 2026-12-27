@@ -1,0 +1,5 @@
+{
+  "extends": ["github>yrmuq/.github"],
+  "enabledManagers": ["github-actions"],
+  "includePaths": [".github/workflows/**"]
+}
