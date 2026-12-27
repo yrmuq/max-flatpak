@@ -5,21 +5,33 @@ on:
     - cron: "0 9 * * 5"
   workflow_dispatch:
 
-permissions:
-  contents: write
-  actions: write
+permissions: {contents: read}
 
 jobs:
   update:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
+    outputs:
+      digest: ${{ steps.pins.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          persist-credentials: false
 
       - name: Check library versions
-        run: python3 scripts/bump-libs.py
+        id: pins
+        run: |
+          python3 scripts/bump-libs.py
+          if ! git diff --quiet -- max-deps.yaml; then
+            echo "digest=$(sha256sum max-deps.yaml | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.pins.outputs.digest != ''
+        with:
+          name: library-pins
+          path: max-deps.yaml
+          if-no-files-found: error
+          overwrite: true
 
       - name: Compile updated libraries before accepting the pins
         run: |
@@ -38,14 +50,25 @@ jobs:
           PY
           flatpak-builder --user --build-only --force-clean build_dir check.yaml
 
+  promote:
+    needs: update
+    if: needs.update.outputs.digest != ''
+    permissions: {contents: write, actions: write}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: library-pins
+          path: proposed
+          digest-mismatch: error
       - name: Commit library updates
         env:
           GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.update.outputs.digest }}
         run: |
-          if git diff --quiet -- max-deps.yaml; then
-            echo "No library updates"
-            exit 0
-          fi
+          echo "$DIGEST  proposed/max-deps.yaml" | sha256sum --check -
+          cp proposed/max-deps.yaml max-deps.yaml
           git config user.name "yrmuq"
           git config user.email "76932153+yrmuq@users.noreply.github.com"
           git add max-deps.yaml

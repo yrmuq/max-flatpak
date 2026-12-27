@@ -16,7 +16,7 @@ for attempt in {1..30}; do
   run=$(gh run list --workflow trivy.yml --event workflow_dispatch --commit "$sha" --json databaseId,headBranch \
     --jq ".[] | select(.headBranch==\"$tag\") | .databaseId" | head -1)
   if [[ -n "$run" ]]; then
-    gh run watch "$run" --exit-status --interval 10
+    gh run watch "$run" --exit-status --interval 10 > /dev/null || { gh run view "$run"; exit 1; }
     git push origin "$sha:refs/heads/main"
     exit 0
   fi

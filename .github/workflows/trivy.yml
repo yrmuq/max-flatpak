@@ -23,6 +23,7 @@ jobs:
     permissions: {contents: read, actions: read, security-events: write}
     uses: yrmuq/.github/.github/workflows/sarif.yml@main
   wrapper-check:
+    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-wrapper' || 'wrapper-check' }}
     needs: [validate, scan]
     if: always() && !cancelled()
     runs-on: ubuntu-26.04
@@ -37,3 +38,22 @@ jobs:
           test "${{ needs.scan.outputs.source_sha }}" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash scripts/check.sh
+  record:
+    needs: wrapper-check
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/verify/') && needs.wrapper-check.result == 'success'
+    runs-on: ubuntu-26.04
+    permissions: {statuses: write}
+    steps:
+      - name: Record the verified commit for protected promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/tags/verify/$GITHUB_SHA"
+          target="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          api="repos/$GITHUB_REPOSITORY"
+          id=$(gh api "$api/statuses/$GITHUB_SHA" -f context=wrapper-check -f state=success \
+            -f description='Wrapper, configuration and security checks passed' -f target_url="$target" --jq .id)
+          gh api "$api/commits/$GITHUB_SHA/statuses" | jq -e --arg url "$target" --argjson id "$id" '
+            first(.[] | select(.context == "wrapper-check")) |
+            .state == "success" and .id == $id and .target_url == $url and .creator.login == "github-actions[bot]"'

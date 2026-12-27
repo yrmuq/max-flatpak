@@ -1,1 +1,1 @@
-<!-- max-flatpak. Record only fully verified project modules. -->
+repo: 1.0 / 27.12.26
