@@ -67,9 +67,13 @@ def resolve():
     return select(xml)
 
 
-def version_number(ver, rel):
-    # RPM can split a four-part version between Version and Release.
+def version_number(ver, rel, filename_version):
+    # MAX uses RPM revision 1. Only the authenticated filename has the build number.
     if re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", ver):
+        if rel == "1":
+            if filename_version.startswith(ver + ".") and VERSION.fullmatch(filename_version):
+                return filename_version
+            return ver + ".0"
         ver += "." + rel.partition(".")[0]
     return ver if VERSION.fullmatch(ver) else None
 
@@ -86,14 +90,15 @@ def select(xml):
         arch = pkg.findtext("{*}arch")
         if arch and arch != "x86_64":
             continue
+        links = [node.get("href", "") for node in pkg.findall("{*}location")]
+        filename = links[0].removeprefix("MAX-").removesuffix(".rpm") if len(links) == 1 else ""
         versions = pkg.findall("{*}version")
         version = None
         if len(versions) == 1:
-            version = version_number(versions[0].get("ver", ""), versions[0].get("rel", ""))
+            version = version_number(versions[0].get("ver", ""), versions[0].get("rel", ""), filename)
         if not arch or not version:
             raise ValueError("MAX-R12: invalid or missing MAX version or architecture")
         number = tuple(map(int, version.split(".")))
-        links = [node.get("href", "") for node in pkg.findall("{*}location")]
         for href in links:
             if href.startswith("MAX-") and href.endswith(".rpm") and VERSION.fullmatch(href[4:-4]):
                 number = max(number, tuple(map(int, href[4:-4].split("."))))
@@ -134,7 +139,7 @@ def verify_rpm(version):
                 "%{NAME}\t%{ARCH}\t%{VERSION}\t%{RELEASE}", "max.rpm"
             ], text=True)
             name, arch, ver, rel = header.split("\t")
-            if name.lower() != "max" or arch != "x86_64" or version_number(ver, rel) != version:
+            if name.lower() != "max" or arch != "x86_64" or version_number(ver, rel, version) != version:
                 raise ValueError
         except (ValueError, subprocess.CalledProcessError) as error:
             raise ValueError("MAX-R10: unexpected MAX RPM header identity") from error

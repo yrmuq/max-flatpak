@@ -52,6 +52,17 @@ class VendorTests(unittest.TestCase):
         split = package().replace(f'ver="{VERSION}" rel="1"', 'ver="26.46.0" rel="87845.el9"')
         self.assertEqual(select(split), (VERSION, SHA))
 
+    def test_vendor_revision_is_not_the_build_number(self):
+        normal = package().replace(f'ver="{VERSION}"', 'ver="26.46.0"')
+        previous = normal.replace("87845", "87000")
+        self.assertEqual(select(previous, normal), (VERSION, SHA))
+        with self.assertRaisesRegex(ValueError, "MAX-R03"):
+            select(normal.replace('ver="26.46.0"', 'ver="26.45.0"'))
+        with patch.object(vendor, "trusted_key", return_value=b"dummy"), \
+             patch.object(subprocess, "run"), \
+             patch.object(subprocess, "check_output", side_effect=["Signature: OK", "max\tx86_64\t26.46.0\t1"]):
+            vendor.verify_rpm(VERSION)
+
     def test_invalid_newest_cannot_fall_back(self):
         for bad in [package(digest=""), package(href="MAX-26.46.0.87844.rpm"),
                     package().replace("location", "other"), package().replace("checksum", "other")]:

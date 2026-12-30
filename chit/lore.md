@@ -33,4 +33,5 @@
 # External Compatibility Constraints
 
 - Package only the official x86_64 RPM. Upstream publishes no ARM build, so do not add an arm64 Flatpak until that package exists.
+- RPM revision 1 is not the fourth version field. Use the build number from the signed filename after matching the other three fields to the package and header.
 - Use the upstream package version as the release tag. Do not invent a separate package version.
