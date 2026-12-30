@@ -10,3 +10,4 @@ public_repo/
 bundle_repo/
 repomd.xml
 primary.xml
+/stage/

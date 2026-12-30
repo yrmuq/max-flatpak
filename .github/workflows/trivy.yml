@@ -31,12 +31,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !**/*.[eE][nN][vV]*
       - name: Require validation and scan of this commit
         run: |
           test "${{ needs.validate.result }}" = success
           test "${{ needs.scan.result }}" = success
           test "${{ needs.scan.outputs.source_sha }}" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qt6-multimedia-dev pulseaudio pulseaudio-utils python3-yaml
           bash scripts/check.sh
   record:
     needs: wrapper-check

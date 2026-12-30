@@ -17,8 +17,8 @@ desktop:
   manifest: ru.max.Unofficial.bundle.yaml
   remote: max-unofficial
   url: https://yrmuq.github.io/max-flatpak/
-  key: packaging/update-key.gpg
-  key_sha256: 37d0d20359626399837440247e8f02842adb024125c1965d6937151941e60ac9
+  key_sha256: 9b1c5d8989802b239a514de67e5688e06eef1ef31ba7e9791e54b462d670435a
+  history_key: 5e874f383f06cb1f782ef14b3d2827471e588441:37d0d20359626399837440247e8f02842adb024125c1965d6937151941e60ac9:7915d1a278e11208b1fac067fba5138cdd7611639fd935167ddaba5e2dc693e9
   libraries: max-deps.yaml
 commands:
   check: bash scripts/check.sh

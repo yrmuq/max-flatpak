@@ -3,7 +3,9 @@
 set -euo pipefail
 sha=$(git rev-parse HEAD)
 tag="verify/$sha"
-test "$(git rev-parse HEAD^)" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+parent=$(git rev-parse HEAD^)
+test "$parent" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+test -z "$(git ls-remote origin "refs/tags/$tag")"
 git push origin "$sha:refs/tags/$tag"
 cleanup() {
   if [[ "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" == "$sha" ]]; then
@@ -11,16 +13,20 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-gh workflow run trivy.yml --ref "$tag"
-for attempt in {1..30}; do
-  run=$(gh run list --workflow trivy.yml --event workflow_dispatch --commit "$sha" --json databaseId,headBranch \
-    --jq ".[] | select(.headBranch==\"$tag\") | .databaseId" | head -1)
-  if [[ -n "$run" ]]; then
-    gh run watch "$run" --exit-status --interval 10 > /dev/null || { gh run view "$run"; exit 1; }
-    git push origin "$sha:refs/heads/main"
-    exit 0
-  fi
-  sleep 5
-done
-echo 'MAX-V04: no validation run for the proposed commit' >&2
-exit 1
+api='repos/{owner}/{repo}/actions'
+run=$(gh api -X POST -H 'X-GitHub-Api-Version: 2026-03-10' \
+  "$api/workflows/trivy.yml/dispatches" -f ref="$tag" --jq .workflow_run_id)
+if [[ ! "$run" =~ ^[1-9][0-9]*$ ]]; then
+  echo 'MAX-V04: no validation run for the proposed commit' >&2
+  exit 1
+fi
+gh run watch "$run" --exit-status --interval 10 > /dev/null || { gh run view "$run"; exit 1; }
+if ! gh api "$api/runs/$run" | jq -e --arg sha "$sha" --arg tag "$tag" --argjson id "$run" '
+  .id == $id and .head_sha == $sha and .head_branch == $tag and
+  .path == ".github/workflows/trivy.yml" and .event == "workflow_dispatch" and
+  .status == "completed" and .conclusion == "success"' >/dev/null; then
+  echo 'MAX-V05: validation result did not match the requested workflow, commit and tag' >&2
+  exit 1
+fi
+test "$parent" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+git push origin "$sha:refs/heads/main"

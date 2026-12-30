@@ -18,6 +18,13 @@ on:
         description: Publish to Pages and GitHub Releases
         type: boolean
         default: false
+      replace_id:
+        description: Exact current release ID to replace if the upstream tag is unchanged
+        type: string
+      key_change:
+        description: Include the signing key change notice in this release
+        type: boolean
+        default: false
       withdraw:
         description: Confirmed broken latest MAX.flatpak SHA256 (withdrawal only)
         type: string
@@ -36,6 +43,10 @@ jobs:
     with:
       publish: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
       withdraw: ${{ inputs.withdraw || '' }}
+      replace_id: ${{ inputs.replace_id || '' }}
+      notice: >-
+        ${{ inputs.key_change && 'Обновлён ключ подписи Flatpak. Если MAX уже установлен из прежнего источника, закройте приложение, удалите старую установку без удаления данных и источник max-unofficial. Затем установите заново по файлу ru.max.Unofficial.flatpakref из этого выпуска. Для автономной установки скачайте новый MAX.flatpak.' || '' }}
       fallback: ${{ inputs.fallback || '' }}
     secrets:
-      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+      FLATPAK_GPG_KEY: ${{ secrets.MAX_FLATPAK_GPG_KEY }}
+      FLATPAK_GPG_PASSWORD: ${{ secrets.MAX_FLATPAK_GPG_PASSWORD }}

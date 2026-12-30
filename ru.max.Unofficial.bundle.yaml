@@ -67,9 +67,9 @@ modules:
       - type: file
         path: ru.max.Unofficial.desktop
       - type: file
-        path: ru.max.Unofficial.metainfo.xml
+        path: stage/ru.max.Unofficial.metainfo.xml
       - type: file
-        path: ru.max.Unofficial.png
+        path: stage/ru.max.Unofficial.png
       - type: file
         path: krb5.conf
       - type: dir
